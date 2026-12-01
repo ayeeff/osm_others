@@ -180,6 +180,22 @@ map.once("load", () => {
   window.__ready = true;
 });
 
+function captureNonBlankTiles(cells) {
+  const glCanvas = map.getCanvas();
+  const out = [];
+  for (const c of cells) {
+    sliceCtx.clearRect(0, 0, 512, 512);
+    sliceCtx.drawImage(glCanvas, c.gx * 512, c.gy * 512, 512, 512, 0, 0, 512, 512);
+    const px = sliceCtx.getImageData(256, 256, 1, 1).data;
+    const px2 = sliceCtx.getImageData(64, 64, 1, 1).data;
+    if (px[3] < 250 || px2[3] < 250 || (px[0] + px[1] + px[2] < 15 && px2[0] + px2[1] + px2[2] < 15)) {
+      return null;
+    }
+    out.push({ x: c.x, y: c.y, b64: sliceCanvas.toDataURL("image/webp", 0.86).split(",")[1] });
+  }
+  return out;
+}
+
 window.renderGridTiles = async function (z, centerLng, centerLat, cells) {
   await new Promise((resolve) => {
     let finished = false;
@@ -198,18 +214,22 @@ window.renderGridTiles = async function (z, centerLng, centerLat, cells) {
     map.jumpTo({ center: [centerLng, centerLat], zoom: z, pitch: 0, bearing: 0 });
   });
 
-  return await new Promise((resolve) => {
-    map.once("render", () => {
-      const glCanvas = map.getCanvas();
-      const out = [];
-      for (const c of cells) {
-        sliceCtx.clearRect(0, 0, 512, 512);
-        sliceCtx.drawImage(glCanvas, c.gx * 512, c.gy * 512, 512, 512, 0, 0, 512, 512);
-        out.push({ x: c.x, y: c.y, b64: sliceCanvas.toDataURL("image/webp", 0.86).split(",")[1] });
-      }
-      resolve(out);
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const res = await new Promise((resolve) => {
+      const t = setTimeout(() => resolve(captureNonBlankTiles(cells)), 1500);
+      map.once("render", () => {
+        clearTimeout(t);
+        resolve(captureNonBlankTiles(cells));
+      });
+      map.triggerRepaint();
     });
-    map.triggerRepaint();
+    if (res) return res;
+    await new Promise((r) => setTimeout(r, 350 * (attempt + 1)));
+  }
+  return captureNonBlankTiles(cells) || cells.map((c) => {
+    sliceCtx.fillStyle = pal.earth;
+    sliceCtx.fillRect(0, 0, 512, 512);
+    return { x: c.x, y: c.y, b64: sliceCanvas.toDataURL("image/webp", 0.86).split(",")[1] };
   });
 };
 </script></body></html>`;
@@ -284,9 +304,9 @@ export async function renderStyledBasemapTiles({ basePath, terrainPath, styleKey
       for (const b of batches.values()) jobs.push(b);
     }
 
-    console.log(`Rendering ${jobs.length} batches across 4 parallel browser workers...`);
+    console.log(`Rendering ${jobs.length} batches across 2 parallel browser workers...`);
     let done = 0;
-    const workers = Array.from({ length: 4 }, async () => {
+    const workers = Array.from({ length: 2 }, async () => {
       const page = await context.newPage();
       page.on("pageerror", (e) => console.error("[render pageerror]", e.message));
       await page.goto(url, { waitUntil: "domcontentloaded", timeout: 60000 });

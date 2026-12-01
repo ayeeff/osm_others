@@ -190,10 +190,12 @@ async function main() {
       { z: 16, x: 59157, y: 40213 },
       { z: 14, x: 14796, y: 10054 },
       { z: 14, x: 14790, y: 10057 },
+      { z: 14, x: 14795, y: 10054 },
       { z: 9, x: 461, y: 313 },
     ]) {
       const info = await verifyPmtilesV3(outPath, c);
       console.log(`Verified ${c.z}/${c.x}/${c.y}: ${info.sampleBytes}B`);
+      if (info.sampleBytes < 1800) throw new Error(`Tile ${c.z}/${c.x}/${c.y} looks blank (${info.sampleBytes}B)`);
     }
   }
   const stat = fs.statSync(outPath);
