@@ -129,16 +129,27 @@ async function main() {
   const iso = await enumerateTiles(isoPath);
   const tileMap = new Map();
   const aiZ14Map = new Map();
+  let discardedBlank = 0;
   for (const [z, x, y] of iso.coords) {
     if (z < 14) continue;
     const r = await iso.pm.getZxy(z, x, y);
     if (r && r.data) {
-      const rec = { z, x, y, data: Buffer.from(r.data) };
+      const buf = Buffer.from(r.data);
+      if (z === 14 && buf.byteLength < 4000) {
+        try {
+          const st = await sharp(buf).stats();
+          const c = st.channels;
+          const isBlack = c.length >= 3 && c[0].max < 20 && c[1].max < 20 && c[2].max < 20;
+          const isTransparent = c.length >= 4 && c[3].max < 20;
+          if (isBlack || isTransparent) { discardedBlank++; continue; }
+        } catch {}
+      }
+      const rec = { z, x, y, data: buf };
       tileMap.set(`${z}/${x}/${y}`, rec);
       if (z === 14) aiZ14Map.set(`${x}/${y}`, rec);
     }
   }
-  console.log(`Preserved ${tileMap.size} existing AI tiles (${aiZ14Map.size} at z14).`);
+  console.log(`Preserved ${tileMap.size} existing non-blank tiles (${aiZ14Map.size} at z14, discarded ${discardedBlank} blank z14 tiles).`);
 
   console.log("Enumerating vector basemap tiles...");
   const base = await enumerateTiles(basePath);
