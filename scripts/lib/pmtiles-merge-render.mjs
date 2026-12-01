@@ -1,7 +1,7 @@
 /**
  * scripts/lib/pmtiles-merge-render.mjs
  *
- * Local HTTP + Playwright MapLibre GL JS renderer that renders Protomaps MVT
+ * Local HTTP + parallel Playwright MapLibre GL JS renderer that renders Protomaps MVT
  * vector tiles (<slug>.pmtiles) into 512x512 WebP raster tiles styled with the
  * Isometric Metro Skirt palette and optional hillshade.
  */
@@ -10,7 +10,6 @@ import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import sharp from "sharp";
 import { chromium } from "playwright";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -58,7 +57,7 @@ function serveRangeFile(filePath, req, res) {
 function buildRenderHtml(hasTerrain, styleKey) {
   return `<!doctype html><html><head><meta charset="utf-8"/>
 <link rel="stylesheet" href="/js/maplibre-gl.css"/>
-<style>html,body,#map{margin:0;padding:0;width:3072px;height:3072px;overflow:hidden;background:#368aa5;}</style>
+<style>html,body,#map{margin:0;padding:0;width:2048px;height:2048px;overflow:hidden;background:#368aa5;}</style>
 <script src="/js/pmtiles.js"></script>
 </head><body><div id="map"></div>
 <script type="module">
@@ -171,26 +170,42 @@ function buildWaterPattern() {
   map.setPaintProperty("pm-water", "fill-pattern", "water-pat");
 }
 
+const sliceCanvas = document.createElement("canvas");
+sliceCanvas.width = 512; sliceCanvas.height = 512;
+const sliceCtx = sliceCanvas.getContext("2d");
+
 map.once("load", () => {
   buildWaterPattern();
   window.__ready = true;
 });
 
-window.renderGrid = async function (z, centerLng, centerLat) {
-  return new Promise((resolve) => {
-    const done = () => {
-      if (!map.areTilesLoaded()) {
-        map.once("idle", done);
-        return;
-      }
-      requestAnimationFrame(() => {
-        resolve(map.getCanvas().toDataURL("image/png").split(",")[1]);
-      });
+window.renderGridTiles = async function (z, centerLng, centerLat, cells) {
+  await new Promise((resolve) => {
+    let finished = false;
+    const finish = () => {
+      if (finished) return;
+      finished = true;
+      clearTimeout(timer);
+      map.off("idle", onIdle);
+      requestAnimationFrame(() => resolve());
     };
-    map.once("idle", done);
+    const onIdle = () => {
+      if (map.areTilesLoaded()) finish();
+    };
+    const timer = setTimeout(finish, 8000);
+    map.on("idle", onIdle);
     map.jumpTo({ center: [centerLng, centerLat], zoom: z, pitch: 0, bearing: 0 });
     map.triggerRepaint();
   });
+
+  const glCanvas = map.getCanvas();
+  const out = [];
+  for (const c of cells) {
+    sliceCtx.clearRect(0, 0, 512, 512);
+    sliceCtx.drawImage(glCanvas, c.gx * 512, c.gy * 512, 512, 512, 0, 0, 512, 512);
+    out.push({ x: c.x, y: c.y, b64: sliceCanvas.toDataURL("image/webp", 0.86).split(",")[1] });
+  }
+  return out;
 };
 </script></body></html>`;
 }
@@ -247,49 +262,49 @@ export async function renderStyledBasemapTiles({ basePath, terrainPath, styleKey
     ],
   });
   try {
-    const context = await browser.newContext({ viewport: { width: 3072, height: 3072 }, deviceScaleFactor: 1 });
-    const page = await context.newPage();
-    page.on("pageerror", (e) => console.error("[render pageerror]", e.message));
-    await page.goto(url, { waitUntil: "domcontentloaded", timeout: 60000 });
-    await page.waitForFunction("window.__ready === true", null, { timeout: 60000 });
-
+    const context = await browser.newContext({ viewport: { width: 2048, height: 2048 }, deviceScaleFactor: 1 });
     const zooms = [...neededByZoom.keys()].sort((a, b) => a - b);
+    const jobs = [];
     for (const z of zooms) {
       const tiles = neededByZoom.get(z);
       if (!tiles || tiles.length === 0) continue;
-
       const batches = new Map();
       for (const { x, y } of tiles) {
         const bx = Math.floor(x / 4) * 4;
         const by = Math.floor(y / 4) * 4;
-        const bk = `${bx}/${by}`;
-        if (!batches.has(bk)) batches.set(bk, { bx, by, list: [] });
-        batches.get(bk).list.push({ x, y });
+        const bk = `${z}/${bx}/${by}`;
+        if (!batches.has(bk)) batches.set(bk, { z, bx, by, list: [] });
+        batches.get(bk).list.push({ x, y, gx: x - bx, gy: y - by });
       }
+      for (const b of batches.values()) jobs.push(b);
+    }
 
-      let done = 0;
-      const batchList = [...batches.values()];
-      for (const b of batchList) {
-        const c = tileCornerLngLat(z, b.bx + 2, b.by + 2);
-        const pngB64 = await page.evaluate(({ z, lng, lat }) => window.renderGrid(z, lng, lat), { z, lng: c.lng, lat: c.lat });
-        const pngBuf = Buffer.from(pngB64, "base64");
-        for (const { x, y } of b.list) {
-          const gx = x - b.bx;
-          const gy = y - b.by;
-          const left = 512 + gx * 512;
-          const top = 512 + gy * 512;
-          const webp = await sharp(pngBuf)
-            .extract({ left, top, width: 512, height: 512 })
-            .webp({ quality: 86 })
-            .toBuffer();
-          outTileMap.set(`${z}/${x}/${y}`, { z, x, y, data: webp });
+    console.log(`Rendering ${jobs.length} batches across 4 parallel browser workers...`);
+    let done = 0;
+    const workers = Array.from({ length: 4 }, async () => {
+      const page = await context.newPage();
+      page.on("pageerror", (e) => console.error("[render pageerror]", e.message));
+      await page.goto(url, { waitUntil: "domcontentloaded", timeout: 60000 });
+      await page.waitForFunction("window.__ready === true", null, { timeout: 60000 });
+      while (jobs.length > 0) {
+        const b = jobs.shift();
+        if (!b) break;
+        const c = tileCornerLngLat(b.z, b.bx + 2, b.by + 2);
+        const resTiles = await page.evaluate(
+          ({ z, lng, lat, cells }) => window.renderGridTiles(z, lng, lat, cells),
+          { z: b.z, lng: c.lng, lat: c.lat, cells: b.list },
+        );
+        for (const t of resTiles) {
+          outTileMap.set(`${b.z}/${t.x}/${t.y}`, { z: b.z, x: t.x, y: t.y, data: Buffer.from(t.b64, "base64") });
         }
         done++;
-        if (done % 25 === 0 || done === batchList.length) {
-          console.log(`  z${z}: ${done}/${batchList.length} batches (${tiles.length} tiles)`);
+        if (done % 25 === 0 || jobs.length === 0) {
+          console.log(`  Progress: ${done} batches rendered (remaining=${jobs.length})`);
         }
       }
-    }
+      await page.close();
+    });
+    await Promise.all(workers);
     await context.close();
   } finally {
     await browser.close();
