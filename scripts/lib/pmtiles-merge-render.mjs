@@ -191,7 +191,7 @@ function captureNonBlankTiles(cells) {
     if (px[3] < 250 || px2[3] < 250 || (px[0] + px[1] + px[2] < 15 && px2[0] + px2[1] + px2[2] < 15)) {
       return null;
     }
-    out.push({ x: c.x, y: c.y, b64: sliceCanvas.toDataURL("image/webp", 0.86).split(",")[1] });
+    out.push({ x: c.x, y: c.y, b64: sliceCanvas.toDataURL("image/webp", 0.75).split(",")[1] });
   }
   return out;
 }
@@ -229,7 +229,7 @@ window.renderGridTiles = async function (z, centerLng, centerLat, cells) {
   return captureNonBlankTiles(cells) || cells.map((c) => {
     sliceCtx.fillStyle = pal.earth;
     sliceCtx.fillRect(0, 0, 512, 512);
-    return { x: c.x, y: c.y, b64: sliceCanvas.toDataURL("image/webp", 0.86).split(",")[1] };
+    return { x: c.x, y: c.y, b64: sliceCanvas.toDataURL("image/webp", 0.75).split(",")[1] };
   });
 };
 </script></body></html>`;
