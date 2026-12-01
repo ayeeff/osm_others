@@ -146,6 +146,7 @@ const map = new maplibregl.Map({
   fadeDuration: 0,
   attributionControl: false,
   interactive: false,
+  canvasContextAttributes: { preserveDrawingBuffer: true },
   preserveDrawingBuffer: true,
 });
 
@@ -187,25 +188,29 @@ window.renderGridTiles = async function (z, centerLng, centerLat, cells) {
       finished = true;
       clearTimeout(timer);
       map.off("idle", onIdle);
-      requestAnimationFrame(() => resolve());
+      resolve();
     };
     const onIdle = () => {
       if (map.areTilesLoaded()) finish();
     };
-    const timer = setTimeout(finish, 8000);
+    const timer = setTimeout(finish, 12000);
     map.on("idle", onIdle);
     map.jumpTo({ center: [centerLng, centerLat], zoom: z, pitch: 0, bearing: 0 });
-    map.triggerRepaint();
   });
 
-  const glCanvas = map.getCanvas();
-  const out = [];
-  for (const c of cells) {
-    sliceCtx.clearRect(0, 0, 512, 512);
-    sliceCtx.drawImage(glCanvas, c.gx * 512, c.gy * 512, 512, 512, 0, 0, 512, 512);
-    out.push({ x: c.x, y: c.y, b64: sliceCanvas.toDataURL("image/webp", 0.86).split(",")[1] });
-  }
-  return out;
+  return await new Promise((resolve) => {
+    map.once("render", () => {
+      const glCanvas = map.getCanvas();
+      const out = [];
+      for (const c of cells) {
+        sliceCtx.clearRect(0, 0, 512, 512);
+        sliceCtx.drawImage(glCanvas, c.gx * 512, c.gy * 512, 512, 512, 0, 0, 512, 512);
+        out.push({ x: c.x, y: c.y, b64: sliceCanvas.toDataURL("image/webp", 0.86).split(",")[1] });
+      }
+      resolve(out);
+    });
+    map.triggerRepaint();
+  });
 };
 </script></body></html>`;
 }
