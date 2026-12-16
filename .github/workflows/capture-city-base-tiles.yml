@@ -1,0 +1,210 @@
+name: Capture city base tiles
+
+# Renders a city's base-tile set with the vendored isometric renderer
+# (scripts/isometric-render) on GitHub Actions runners.
+#
+# mode=cbd       a cells x cells block of native z14 tiles centred on
+#                lat/lon, plus every native z15 child of those cells.
+# mode=manhattan the z14 cells that intersect the Manhattan Island polygon
+#                (33 cells) plus their z15 children.
+#
+# Two cameras are captured for every cell:
+#   topdown  the repo's flagship recipe - zoom 15.0, pitch 34, vector only.
+#            A 1024px capture at zoom 15.0 spans exactly one native z14 tile,
+#            so the 1/2 slice lands on the real web-mercator tile grid.
+#   iso3d    the legacy isometric.nyc camera - azimuth -15, elevation -45
+#            (pitch 58), view_height solved so the capture covers the cell.
+#
+# Output: one workflow artifact named base-tiles-<city>, containing
+#   z14/      top-down base tiles      512x512 PNG
+#   z15/      top-down z15 children    512x512 PNG
+#   z14-3d/   isometric.nyc 3D tiles   512x512 PNG
+#   z15-3d/   isometric.nyc 3D z15     512x512 PNG
+#   manifest.json
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "cbd (a block around lat/lon) or manhattan (polygon)"
+        required: false
+        default: "cbd"
+      city:
+        description: "City slug, used for the artifact name"
+        required: false
+        default: "manhattan"
+      lat:
+        description: "CBD centre latitude (cbd mode)"
+        required: false
+        default: "40.71"
+      lon:
+        description: "CBD centre longitude (cbd mode)"
+        required: false
+        default: "-74.01"
+      cells:
+        description: "z14 cells per side of the CBD block (cbd mode)"
+        required: false
+        default: "2"
+      shards:
+        description: "Parallel shard count (one runner per shard)"
+        required: false
+        default: "6"
+      no_sat:
+        description: "Vector-only renders (skip ESRI satellite + terrarium DEM)"
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: capture-base-tiles-${{ inputs.mode }}-${{ inputs.city }}
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      shards: ${{ steps.plan.outputs.shards }}
+      shard_count: ${{ steps.plan.outputs.shard_count }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build the capture plan
+        id: plan
+        env:
+          MODE: ${{ inputs.mode }}
+          CITY: ${{ inputs.city }}
+          LAT: ${{ inputs.lat }}
+          LON: ${{ inputs.lon }}
+          CELLS: ${{ inputs.cells }}
+        run: |
+          set -euo pipefail
+          if [ "$MODE" = "manhattan" ]; then
+            node scripts/isometric-capture/plan-manhattan.mjs --out plan.json
+          else
+            node scripts/isometric-capture/plan-city.mjs --city "$CITY" --lat "$LAT" --lon "$LON" --cells "$CELLS" --out plan.json
+          fi
+          TASKS=$(jq '.tasks | length' plan.json)
+          N=$(printf '%s' '${{ inputs.shards }}' | tr -cd '0-9')
+          [ -z "$N" ] && N=6
+          [ "$N" -lt 1 ] && N=1
+          [ "$N" -gt 40 ] && N=40
+          if [ "$N" -gt "$TASKS" ]; then N=$TASKS; fi
+          echo "tasks=$TASKS  shards=$N  city=$CITY"
+          # comma-joined JSON array of shard indices: [0,1,2,...]
+          SHARDS=$(seq -s, 0 $((N-1)))
+          echo "shards=[$SHARDS]" >> "$GITHUB_OUTPUT"
+          echo "shard_count=$N" >> "$GITHUB_OUTPUT"
+
+  capture:
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix:
+        shard: ${{ fromJSON(needs.plan.outputs.shards) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install capture dependencies
+        run: |
+          set -euo pipefail
+          npm install --no-save --no-audit --no-fund playwright@latest sharp@0.33.5
+          npx playwright install --with-deps chromium
+
+      - name: Build the isometric renderer
+        working-directory: scripts/isometric-render
+        run: |
+          set -euo pipefail
+          npm install --no-audit --no-fund
+          npm run build
+
+      - name: Capture shard ${{ matrix.shard }}
+        env:
+          SHARD: ${{ matrix.shard }}
+          SHARD_COUNT: ${{ needs.plan.outputs.shard_count }}
+          NO_SAT: ${{ inputs.no_sat }}
+          MODE: ${{ inputs.mode }}
+          CITY: ${{ inputs.city }}
+          LAT: ${{ inputs.lat }}
+          LON: ${{ inputs.lon }}
+          CELLS: ${{ inputs.cells }}
+        run: |
+          set -euo pipefail
+          if [ "$MODE" = "manhattan" ]; then
+            node scripts/isometric-capture/plan-manhattan.mjs --out plan.json
+          else
+            node scripts/isometric-capture/plan-city.mjs --city "$CITY" --lat "$LAT" --lon "$LON" --cells "$CELLS" --out plan.json
+          fi
+          ARGS=(--plan plan.json --out out)
+          if [ "$NO_SAT" = "true" ]; then ARGS+=(--no-sat); fi
+          node scripts/isometric-capture/capture-base-tiles.mjs "${ARGS[@]}" --shard "$SHARD" --shards "$SHARD_COUNT"
+
+      - name: Upload shard ${{ matrix.shard }}
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: base-tiles-${{ inputs.city }}-shard-${{ matrix.shard }}
+          path: out/
+          retention-days: 30
+          if-no-files-found: warn
+
+  merge:
+    needs: capture
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install merge dependencies
+        run: |
+          set -euo pipefail
+          npm install --no-save --no-audit --no-fund sharp@0.33.5
+
+      - name: Rebuild the capture plan
+        env:
+          MODE: ${{ inputs.mode }}
+          CITY: ${{ inputs.city }}
+          LAT: ${{ inputs.lat }}
+          LON: ${{ inputs.lon }}
+          CELLS: ${{ inputs.cells }}
+        run: |
+          set -euo pipefail
+          if [ "$MODE" = "manhattan" ]; then
+            node scripts/isometric-capture/plan-manhattan.mjs --out plan.json
+          else
+            node scripts/isometric-capture/plan-city.mjs --city "$CITY" --lat "$LAT" --lon "$LON" --cells "$CELLS" --out plan.json
+          fi
+
+      - name: Download every shard
+        uses: actions/download-artifact@v4
+        with:
+          pattern: base-tiles-${{ inputs.city }}-shard-*
+          path: merged
+
+      - name: Merge and audit
+        run: |
+          set -euo pipefail
+          node scripts/isometric-capture/merge-base-tiles.mjs --in merged --out out-final --plan plan.json
+
+      - name: Upload the merged artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: base-tiles-${{ inputs.city }}
+          path: out-final/
+          retention-days: 30
+          if-no-files-found: warn
