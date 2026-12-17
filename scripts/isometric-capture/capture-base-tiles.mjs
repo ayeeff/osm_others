@@ -299,3 +299,9 @@ if (blanks.length) {
   console.error("BLANK TILES: " + JSON.stringify(blanks.slice(0, 20)));
   process.exit(2);
 }
+
+// Exit explicitly. The vite preview child can keep the event loop alive, and a
+// shard that never exits burns the whole 300-minute job timeout. Flush the
+// last log lines first so the runner log is complete.
+await new Promise((r) => process.stdout.write("", r));
+process.exit(0);
