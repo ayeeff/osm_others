@@ -61,6 +61,8 @@ on:
 
 permissions:
   contents: read
+  # actions: read is required to pull the shard artifacts of another run.
+  actions: read
 
 concurrency:
   group: merge-city-base-tiles-${{ inputs.city }}
