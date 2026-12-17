@@ -60,6 +60,11 @@ on:
       patch_satellite:
         type: boolean
         default: true
+      boxline:
+        description: "Sharp box-line 3D building style (flat faces + mask-derived ink outlines)"
+        type: boolean
+        required: false
+        default: true
     # Named secrets this workflow needs. The caller passes them with
     # `secrets: inherit`; `inherit` is only valid on the CALLING job, not
     # under on.workflow_call, where GitHub rejects the whole workflow.
@@ -126,6 +131,11 @@ on:
         type: boolean
         required: false
         default: true
+      boxline:
+        description: "Sharp box-line 3D building style (flat faces + mask-derived ink outlines)"
+        type: boolean
+        required: false
+        default: true
 
 permissions:
   contents: read
@@ -170,7 +180,12 @@ jobs:
           N=$(printf '%s' '${{ inputs.shards }}' | tr -cd '0-9')
           [ -z "$N" ] && N=6
           [ "$N" -lt 1 ] && N=1
-          [ "$N" -gt 40 ] && N=40
+          # A recovery run names its shards explicitly, so the total may be
+          # large: one runner per task turns a two-and-a-half hour shard
+          # into a couple of minutes. Without an explicit list, keep the
+          # matrix small.
+          if [ -n "${{ inputs.shard_ids }}" ]; then MAX_N=5000; else MAX_N=40; fi
+          [ "$N" -gt "$MAX_N" ] && N=$MAX_N
           if [ "$N" -gt "$TASKS" ]; then N=$TASKS; fi
           echo "tasks=$TASKS  shards=$N  city=$CITY"
           # The matrix is the full 0..N-1 range, optionally narrowed to the
@@ -293,15 +308,10 @@ jobs:
       - name: Install capture dependencies
         run: |
           set -euo pipefail
-          npm install --no-save --no-audit --no-fund playwright@latest sharp@0.33.5
-          npx playwright install --with-deps chromium
-
-      - name: Build the isometric renderer
-        working-directory: scripts/isometric-render
-        run: |
-          set -euo pipefail
-          npm install --no-audit --no-fund
-          npm run build
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq xvfb libopengl0 libgl1 libglx0 libglvnd0 libgl1-mesa-dri libegl1 libgles2 libgbm1 libx11-6 libcurl4
+          npm install --no-save --no-audit --no-fund @maplibre/maplibre-gl-native sharp@0.33.5 @aws-sdk/client-s3
+          node -e "require('@maplibre/maplibre-gl-native')"
 
       - name: Capture shard ${{ matrix.shard }}
         env:
@@ -315,6 +325,7 @@ jobs:
           CELLS: ${{ inputs.cells }}
           CAMERAS: ${{ inputs.cameras }}
           BBOX: ${{ inputs.bbox }}
+          BOXLINE: ${{ inputs.boxline }}
         run: |
           set -euo pipefail
           if [ "$MODE" = "manhattan" ]; then
@@ -326,7 +337,32 @@ jobs:
           fi
           ARGS=(--plan plan.json --out out)
           if [ "$NO_SAT" = "true" ]; then ARGS+=(--no-sat); fi
-          node scripts/isometric-capture/capture-base-tiles.mjs "${ARGS[@]}" --shard "$SHARD" --shards "$SHARD_COUNT"
+          if [ "$BOXLINE" = "true" ]; then ARGS+=(--boxline); fi
+          xvfb-run -a -s "-screen 0 1024x1024x24" node scripts/isometric-capture/capture-base-tiles-native.mjs "${ARGS[@]}" --shard "$SHARD" --shards "$SHARD_COUNT"
+
+      - name: Upload shard ${{ matrix.shard }} directly to R2
+        if: success()
+        env:
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          MERGE_WEBHOOK_URL: ${{ vars.MERGE_WEBHOOK_URL }}
+          MERGE_WEBHOOK_TOKEN: ${{ secrets.MERGE_WEBHOOK_TOKEN }}
+          CITY: ${{ inputs.city }}
+          SHARD: ${{ matrix.shard }}
+          SHARD_COUNT: ${{ needs.plan.outputs.shard_count }}
+        run: |
+          set -euo pipefail
+          if [ -z "${R2_ACCESS_KEY_ID:-}" ] || [ -z "${CF_ACCOUNT_ID:-}" ]; then
+            echo "R2 secrets not configured; skipping direct R2 upload"
+            exit 0
+          fi
+          node scripts/isometric-capture/upload-shard-r2.mjs \
+            --city "$CITY" \
+            --run-id "${{ github.run_id }}" \
+            --shard "$SHARD" \
+            --shards "$SHARD_COUNT" \
+            --in out
 
       - name: Upload shard ${{ matrix.shard }}
         if: always()
@@ -339,8 +375,11 @@ jobs:
 
   merge:
     needs: [plan, capture]
+    # The merge is the gate, not the capture job's exit code: a shard that
+    # fails still uploads its tiles, and the merge audit counts them.
+    if: always()
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
 
@@ -393,36 +432,54 @@ jobs:
           # tile into the merged tree and the audit counts it twice.
           LOCAL=$(echo "$LOCAL_SHARDS" | tr -cd '0-9,')
           echo "this run captured shards: $LOCAL"
+          mkdir -p merged/zips
           for RUN in $(echo "$MERGE_RUN_IDS" | tr ',' ' '); do
             [ -z "$RUN" ] && continue
             echo "waiting for run $RUN to finish"
-            for attempt in $(seq 1 60); do
+            for attempt in $(seq 1 90); do
               STATUS=$(gh run view "$RUN" --repo "$GITHUB_REPOSITORY" --json status --jq .status 2>/dev/null || echo unknown)
               [ "$STATUS" = "completed" ] && break
               sleep 20
             done
-            echo "pulling shard artifacts from run $RUN (status=$STATUS)"
-            for i in $(seq 0 $((SHARD_COUNT - 1))); do
-              if echo "$LOCAL" | tr ',' '\n' | grep -qx "$i"; then
-                echo "  shard $i was captured here, skipping"
+            echo "listing artifacts of run $RUN (status=$STATUS)"
+            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN/artifacts?per_page=100" --paginate \
+              --jq '.artifacts[] | [.id, .name] | @tsv' > "merged/zips/run-$RUN.tsv"
+            # Download the shards in parallel: 20 sequential 25 MB pulls do not
+            # fit inside the merge job budget, 8 parallel ones do.
+            while IFS=$'\t' read -r ID NAME; do
+              [ -z "${NAME:-}" ] && continue
+              SHARD=${NAME##*-}
+              if echo "$LOCAL" | tr ',' '\n' | grep -qx "$SHARD"; then
+                echo "  $NAME was captured here, skipping"
                 continue
               fi
-              ATT="base-tiles-$CITY-shard-$i"
-              for attempt in 1 2 3; do
-                if gh run download "$RUN" --repo "$GITHUB_REPOSITORY" --pattern "$ATT" --dir merged; then
-                  echo "  got $ATT"
-                  break
-                fi
-                echo "  attempt $attempt: $ATT not available yet"
-                sleep 20
-              done
-            done
+              echo "  downloading $NAME"
+              (
+                curl -sL --retry 3 --retry-delay 5 -H "Authorization: Bearer $GH_TOKEN" \
+                  -o "merged/zips/$NAME.zip" \
+                  "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts/$ID/zip"
+                unzip -q -o "merged/zips/$NAME.zip" -d "merged/$NAME"
+              ) &
+              while [ "$(jobs -rp | wc -l)" -ge 8 ]; do wait -n; done
+            done < "merged/zips/run-$RUN.tsv"
+            wait
           done
 
       - name: Merge and audit
         run: |
           set -euo pipefail
           node scripts/isometric-capture/merge-base-tiles.mjs --in merged --out out-final --plan plan.json
+
+      # The merge audit flags a tile as blank when its standard deviation is
+      # low. Open water is a uniform gradient and sits just above that line,
+      # so this second pass separates an empty render (dark and flat) from a
+      # tile that is legitimately flat, and writes the report into the artifact.
+      - name: Verify the merged tiles
+        if: always()
+        run: |
+          set +e
+          node scripts/isometric-capture/verify-3d-tiles.mjs --in out-final --plan plan.json
+          echo "verify exit=$?"
 
       - name: Upload the merged artifact
         if: always()
