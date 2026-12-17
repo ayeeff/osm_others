@@ -1,0 +1,188 @@
+name: Merge city base tiles
+
+# Rebuild a city's merged base-tile tree from the shard artifacts of a finished
+# capture run, split into parts.
+#
+# Why split: the merged tree is uploaded as one artifact, and GitHub caps a
+# single artifact at 10 GB. london's full tree is ~22,445 tiles at ~555 KB =
+# ~11.6 GB, so it does not fit in one artifact. Each part is a contiguous
+# group of shards, so no shard is downloaded twice.
+#
+# Usage:
+#   gh workflow run merge-city-base-tiles.yml --repo ayeeff/osm_eu \
+#     -f city=london -f source_run_id=49963298481 \
+#     -f bbox=-0.856934,51.041394,0.615234,51.957807 -f cameras=iso3d \
+#     -f shards=20 -f parts=4
+#
+# The plan is rebuilt from the same arguments the capture used, so the tile
+# count is checked against the plan rather than against a guess.
+
+on:
+  workflow_dispatch:
+    inputs:
+      city:
+        description: "City slug"
+        required: true
+      source_run_id:
+        description: "Run id holding the base-tiles-<city>-shard-* artifacts"
+        required: true
+      mode:
+        description: "cbd | manhattan"
+        required: false
+        default: "cbd"
+      lat:
+        description: "CBD centre latitude (cbd mode)"
+        required: false
+        default: "40.71"
+      lon:
+        description: "CBD centre longitude (cbd mode)"
+        required: false
+        default: "-74.01"
+      cells:
+        description: "z14 cells per side of the CBD block (cbd mode)"
+        required: false
+        default: "2"
+      cameras:
+        description: "both | topdown | iso3d"
+        required: false
+        default: "iso3d"
+      bbox:
+        description: "Scope bbox minLon,minLat,maxLon,maxLat (cbd mode)"
+        required: false
+        default: ""
+      shards:
+        description: "Shard count the capture run used"
+        required: false
+        default: "20"
+      parts:
+        description: "How many part artifacts to split the merged tree into"
+        required: false
+        default: "4"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: merge-city-base-tiles-${{ inputs.city }}
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      matrix_json: ${{ steps.plan.outputs.matrix_json }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Rebuild the plan and the part matrix
+        id: plan
+        env:
+          MODE: ${{ inputs.mode }}
+          CITY: ${{ inputs.city }}
+          LAT: ${{ inputs.lat }}
+          LON: ${{ inputs.lon }}
+          CELLS: ${{ inputs.cells }}
+          CAMERAS: ${{ inputs.cameras }}
+          BBOX: ${{ inputs.bbox }}
+          SHARDS: ${{ inputs.shards }}
+          PARTS: ${{ inputs.parts }}
+        run: |
+          set -euo pipefail
+          if [ "$MODE" = "manhattan" ]; then
+            node scripts/isometric-capture/plan-manhattan.mjs --cameras "$CAMERAS" --out plan.json
+          else
+            PARGS=(--city "$CITY" --lat "$LAT" --lon "$LON" --cells "$CELLS" --cameras "$CAMERAS" --out plan.json)
+            if [ -n "$BBOX" ]; then PARGS+=(--bbox "$BBOX"); fi
+            node scripts/isometric-capture/plan-city.mjs "${PARGS[@]}"
+          fi
+          MATRIX=$(node -e '
+            const S = Number(process.env.SHARDS), P = Number(process.env.PARTS);
+            const per = Math.ceil(S / P), out = [];
+            for (let p = 0; p < P; p++) {
+              const shards = [];
+              for (let s = p * per; s < Math.min(S, (p + 1) * per); s++) shards.push(s);
+              out.push({ part: p, shards });
+            }
+            console.log(JSON.stringify(out));
+          ')
+          echo "matrix_json=$MATRIX" >> "$GITHUB_OUTPUT"
+          echo "parts: $MATRIX" >> "$GITHUB_STEP_SUMMARY"
+
+  merge:
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.matrix_json) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install merge dependencies
+        run: npm install --no-save --no-audit --no-fund sharp@0.33.5
+
+      - name: Rebuild the capture plan
+        env:
+          MODE: ${{ inputs.mode }}
+          CITY: ${{ inputs.city }}
+          LAT: ${{ inputs.lat }}
+          LON: ${{ inputs.lon }}
+          CELLS: ${{ inputs.cells }}
+          CAMERAS: ${{ inputs.cameras }}
+          BBOX: ${{ inputs.bbox }}
+        run: |
+          set -euo pipefail
+          if [ "$MODE" = "manhattan" ]; then
+            node scripts/isometric-capture/plan-manhattan.mjs --cameras "$CAMERAS" --out plan.json
+          else
+            PARGS=(--city "$CITY" --lat "$LAT" --lon "$LON" --cells "$CELLS" --cameras "$CAMERAS" --out plan.json)
+            if [ -n "$BBOX" ]; then PARGS+=(--bbox "$BBOX"); fi
+            node scripts/isometric-capture/plan-city.mjs "${PARGS[@]}"
+          fi
+
+      - name: Write this part's artifact pattern
+        id: pat
+        env:
+          CITY: ${{ inputs.city }}
+          SHARDS: ${{ join(matrix.shards, ' ') }}
+        run: |
+          set -euo pipefail
+          echo "pattern<<EOF" >> "$GITHUB_OUTPUT"
+          for s in $SHARDS; do
+            echo "base-tiles-${CITY}-shard-${s}" >> "$GITHUB_OUTPUT"
+          done
+          echo "EOF" >> "$GITHUB_OUTPUT"
+
+      - name: Download this part's shard artifacts
+        uses: actions/download-artifact@v4
+        with:
+          run-id: ${{ inputs.source_run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          pattern: ${{ steps.pat.outputs.pattern }}
+          path: merged
+
+      - name: Merge and audit this part
+        run: |
+          set -euo pipefail
+          node scripts/isometric-capture/merge-city-parts.mjs \
+            --in merged --out out-final --plan plan.json \
+            --shards "${{ inputs.shards }}" --part ${{ matrix.part }} --parts "${{ inputs.parts }}"
+
+      - name: Upload this part
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: base-tiles-${{ inputs.city }}-p${{ matrix.part }}
+          path: out-final/
+          retention-days: 30
+          if-no-files-found: warn
