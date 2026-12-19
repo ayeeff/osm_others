@@ -368,13 +368,13 @@
   "name": "Auckland",
   "lat": -36.85,
   "lng": 174.76,
-  "z14": 182,
-  "cols": 14,
-  "rows": 13,
-  "minLon": 174.572754,
+  "z14": 225,
+  "cols": 15,
+  "rows": 15,
+  "minLon": 174.550781,
   "maxLon": 174.880371,
-  "minLat": -36.967449,
-  "maxLat": -36.738884,
+  "minLat": -36.985003,
+  "maxLat": -36.721274,
   "bytes": 3767785
  },
  {
@@ -407,18 +407,58 @@
  },
  {
   "slug": "kathmandu",
-  "z14": 0
+  "name": "Kathmandu",
+  "lat": 27.7221,
+  "lng": 85.31982,
+  "z14": 2256,
+  "cols": 48,
+  "rows": 47,
+  "minLon": 84.79248,
+  "maxLon": 85.847168,
+  "minLat": 27.25463,
+  "maxLat": 28.168875,
+  "bytes": 14919975
  },
  {
   "slug": "phnompenh",
-  "z14": 0
+  "name": "Phnompenh",
+  "lat": 11.56601,
+  "lng": 104.89746,
+  "z14": 1254,
+  "cols": 38,
+  "rows": 33,
+  "minLon": 104.501953,
+  "maxLon": 105.336914,
+  "minLat": 11.156845,
+  "maxLat": 11.867351,
+  "bytes": 15388877
  },
  {
   "slug": "tashkent",
-  "z14": 0
+  "name": "Tashkent",
+  "lat": 41.31054,
+  "lng": 69.30176,
+  "z14": 1140,
+  "cols": 30,
+  "rows": 38,
+  "minLon": 68.972168,
+  "maxLon": 69.631348,
+  "minLat": 40.979898,
+  "maxLat": 41.607228,
+  "bytes": 10064153
  },
  {
   "slug": "wellington",
-  "z14": 0
+  "name": "Wellington",
+  "lat": -41.29406,
+  "lng": 174.79248,
+  "z14": 550,
+  "cols": 22,
+  "rows": 25,
+  "minLon": 174.638672,
+  "maxLon": 175.12207,
+  "minLat": -41.393294,
+  "maxLat": -40.979898,
+  "bytes": 3478060
  }
 ]
