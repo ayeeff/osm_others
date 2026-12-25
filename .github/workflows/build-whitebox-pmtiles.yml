@@ -90,7 +90,7 @@ jobs:
     needs: plan
     if: ${{ needs.plan.outputs.has_cities == 'true' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 360
+    timeout-minutes: 350
     strategy:
       fail-fast: false
       max-parallel: 20
