@@ -269,3 +269,31 @@ has completed on CI yet, so the CI figure is an estimate, not a measurement.
    region repos in the same session, verify the touched files are hash-equal
    across repos, and say which repos were mirrored. Never land a shared fix
    in one region only.
+
+## Whitebox & Linked Style PMTiles (Build vs. Update)
+
+All 5 deterministic exterior style archives (`<slug>-isometric.pmtiles`,
+`<slug>-sinosphere.pmtiles`, `<slug>-rainforest.pmtiles`,
+`<slug>-magical.pmtiles`, `<slug>-cyberpunk.pmtiles`) derive from
+`data/<slug>-2d/<slug>-whitebox-topdown.pmtiles` + Overture buildings and use
+batched 1-SVG-per-cell compositing (`--concurrency 4`, zero paid APIs). Build
+and Update are split:
+
+- **Build (`.github/workflows/build-style-pmtiles.yml`)** — use for **first-time
+  style creation** or when changing SVG style generators/structure. Runs a full
+  100%-cell sharded build via `scripts/isometric/build-isometric-pmtiles.mjs`,
+  `scripts/sinosphere/build-sinosphere-pmtiles.mjs`, and
+  `scripts/artstyle/build-artstyle-pmtiles.mjs`.
+- **Update (`.github/workflows/build-whitebox-pmtiles.yml` →
+  `scripts/update-style-pmtiles.mjs` + `scripts/lib/whitebox_diff.mjs`)** — runs
+  automatically after every `view=topdown` whitebox rebuild (`rebuild_styles:
+  true`, or `styles_only: true`). Before overwriting
+  `<slug>-whitebox-topdown.pmtiles`, the whitebox builder snapshots the prior
+  file to `backups/pmtiles/prev/<slug>-whitebox-topdown.pmtiles`. The updater
+  then refreshes **only styles that already exist in R2** for that city,
+  byte-diffs z14 cells against the prior whitebox, re-renders **only dirty
+  cells** (`--cells-file`), splices them into the existing
+  `<slug>-<style>.pmtiles` (copying unchanged tiles byte-for-byte), backs up to
+  `backups/pmtiles/<YYYYMMDD>/`, verifies PMTiles v3, and uploads. Falls back
+  to all cells automatically if no `prev` snapshot exists or
+  `full_style_update=true`.
