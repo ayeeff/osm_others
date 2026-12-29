@@ -281,10 +281,14 @@ and Update are split:
 
 - **Build (`.github/workflows/build-style-pmtiles.yml`)** — use for **first-time
   style creation** or when changing SVG style generators/structure. Runs a full
-  100%-cell sharded build via `scripts/isometric/build-isometric-pmtiles.mjs`,
+  100%-cell sharded build via per-style builders:
+  `scripts/isometric/build-isometric-pmtiles.mjs`,
   `scripts/sinosphere/build-sinosphere-pmtiles.mjs`, and
-  `scripts/artstyle/build-artstyle-pmtiles.mjs`.
+  `scripts/artstyle/build-{rainforest,magical,cyberpunk}-pmtiles.mjs`.
 - **Update (`.github/workflows/build-whitebox-pmtiles.yml` →
+  `scripts/isometric/update-isometric-pmtiles.mjs`,
+  `scripts/sinosphere/update-sinosphere-pmtiles.mjs`,
+  `scripts/artstyle/update-{rainforest,magical,cyberpunk}-pmtiles.mjs` →
   `scripts/update-style-pmtiles.mjs` + `scripts/lib/whitebox_diff.mjs`)** — runs
   automatically after every `view=topdown` whitebox rebuild (`rebuild_styles:
   true`, or `styles_only: true`). Before overwriting
