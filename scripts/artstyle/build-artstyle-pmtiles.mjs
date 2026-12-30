@@ -447,8 +447,23 @@ async function runWorker(A) {
     feats.sort((a, b) => a.hgt - b.hgt);
 
     const paintedMask = new Uint8Array(1024 * 1024);
-    // Color-grade base ground/parks/water to match the style's atmosphere before compositing buildings
+    // Color-grade base ground/parks/water to match the style's atmosphere before compositing roads & buildings
     gradeBaseGround(base, A.style);
+
+    // Fetch transportation layer once: draw ground-level road motifs BEFORE 3D buildings so skyscrapers
+    // naturally occlude streets behind them (fixes cyberpunk neon grid flattening tall towers).
+    let segLayer = null;
+    try {
+      const tt = await pmT.getZxy(14, x14, y14);
+      if (tt) {
+        segLayer = new VectorTile(new Pbf(Buffer.from(tt.data))).layers.segment || null;
+        if (segLayer) {
+          const motifSvg = buildStyleRoadMotifsSvg(A.style, segLayer, feats);
+          if (motifSvg) await compositeSvg(base, paintedMask, motifSvg, 0, 0, 1024, 1024, false);
+        }
+      }
+    } catch (e) { console.log("  road motifs error", x14, y14, e.message); }
+
     if (feats.length > 0) {
       // Chunk buildings so each rasterized SVG stays under librsvg's 1,000,000-element XML limit
       // (dense cells such as Bogota can exceed it in one document). Chunks are composited in the
@@ -484,33 +499,26 @@ async function runWorker(A) {
       await compositeSvg(base, paintedMask, slabParts.join(""), 0, 0, 1024, 1024, false);
     }
 
-    // Style-specific road & streetscape motifs across ALL roads + CBD-only landmark gates
-    try {
-      const tt = await pmT.getZxy(14, x14, y14);
-      if (tt) {
-        const vtT = new VectorTile(new Pbf(Buffer.from(tt.data)));
-        const segLayer = vtT.layers.segment;
-        const motifSvg = buildStyleRoadMotifsSvg(A.style, segLayer, feats);
-        if (motifSvg) await compositeSvg(base, paintedMask, motifSvg, 0, 0, 1024, 1024, false);
-        if (feats.filter(f => f.hgt >= 40).length >= 10) {
-          const gates = selectCbdGateSites(segLayer, feats);
-          for (const g of gates) {
-            const padX = Math.ceil(g.spanPx * 0.9) + 12, padTop = Math.ceil(g.hpx) + 16;
-            const x0 = Math.max(0, Math.floor(g.x - padX)), y0 = Math.max(0, Math.floor(g.y - padTop));
-            const x1 = Math.min(1024, Math.ceil(g.x + padX)), y1 = Math.min(1024, Math.ceil(g.y + 14));
-            if (x1 - x0 < 4 || y1 - y0 < 4) continue;
-            const svg = skin.makeCbdGateSvg(g, { w: x1 - x0, h: y1 - y0, ox: x0, oy: y0 });
-            await compositeSvg(base, paintedMask, svg, x0, y0, x1 - x0, y1 - y0, false);
-            totalGates++;
-          }
+    // CBD-only landmark gates (drawn after buildings, clipped against roofMask)
+    const roofMask = (A.style === "cyberpunk" || A.style === "rainforest" || segLayer) ? buildRoofMask(feats, 1024, 1024) : null;
+    if (segLayer && feats.filter(f => f.hgt >= 40).length >= 10) {
+      try {
+        const gates = selectCbdGateSites(segLayer, feats);
+        for (const g of gates) {
+          const padX = Math.ceil(g.spanPx * 0.9) + 12, padTop = Math.ceil(g.hpx) + 16;
+          const x0 = Math.max(0, Math.floor(g.x - padX)), y0 = Math.max(0, Math.floor(g.y - padTop));
+          const x1 = Math.min(1024, Math.ceil(g.x + padX)), y1 = Math.min(1024, Math.ceil(g.y + 14));
+          if (x1 - x0 < 4 || y1 - y0 < 4) continue;
+          const svg = skin.makeCbdGateSvg(g, { w: x1 - x0, h: y1 - y0, ox: x0, oy: y0 });
+          await compositeSvg(base, paintedMask, svg, x0, y0, x1 - x0, y1 - y0, false, roofMask);
+          totalGates++;
         }
-      }
-    } catch (e) { console.log("  road motifs/gate error", x14, y14, e.message); }
+      } catch (e) { console.log("  cbd gate error", x14, y14, e.message); }
+    }
 
     // Elevated building-to-building CBD skybridges (cyberpunk) & treetop canopy walks (rainforest)
     // Strictly clipped against roofMask so bridges NEVER overlap the top of any building.
     if (A.style === "cyberpunk" || A.style === "rainforest") {
-      const roofMask = buildRoofMask(feats, 1024, 1024);
       const bridges = selectCbdSkybridges(feats, { roofMask });
       for (const br of bridges) {
         const x0 = Math.max(0, Math.floor(Math.min(br.a.x, br.b.x) - br.bridgeH * 0.25 - 18));
