@@ -30,6 +30,7 @@ import { loadNeighborhoodIndex, pixelToLonLat, getNeighborhoodTheme } from "../l
 import { classifyBuildingUse } from "../lib/building_use.mjs";
 import { writePmtilesV3 } from "../lib/whitebox_diff.mjs";
 import { gradeBaseGround, gradeFluxGround } from "../lib/style_ground_grade.mjs";
+import { compositeShadowBase, applyPhotoGrade } from "../lib/photoreal_light.mjs";
 import { FLUX_GROUND_SCHEMA, openFluxGround, headFluxGround, fluxBaseForCell, whiteboxWaterMask, blendWaterLock } from "../lib/flux_ground_base.mjs";
 
 sharp.concurrency(2);
@@ -290,7 +291,7 @@ async function runWorker(A) {
   const wbPath = path.join(tmpDir, "whitebox.pmtiles");
   const srcKey = `data/${A.slug}-2d/${A.slug}-whitebox-topdown.pmtiles`;
   console.log(`[part ${A.part}/${A.parts}] downloading r2:${BUCKET}/${srcKey}...`);
-  const sz = await downloadR2(s3, srcKey, wbPath);
+  const sz = (process.env.WB_LOCAL && fs.existsSync(process.env.WB_LOCAL)) ? (fs.copyFileSync(process.env.WB_LOCAL, wbPath), fs.statSync(wbPath).size) : await downloadR2(s3, srcKey, wbPath);
   console.log(`[part ${A.part}/${A.parts}] downloaded ${(sz / 1e6).toFixed(1)} MB`);
 
   const { cells: allCells } = await enumerateSourceTiles(wbPath);
@@ -474,6 +475,12 @@ async function runWorker(A) {
     }
     const paintedMask = new Uint8Array(1024 * 1024);
     if (!fluxUsed) gradeBaseGround(base, "sinosphere");
+    // Photoreal lighting pass: soft projected cast shadows under the buildings (before buildings paint over them).
+    const photoReal = process.env.PHOTOREAL !== "off";
+    if (photoReal && feats.length > 0) {
+      try { await compositeShadowBase(sharp, base, feats, { width: 1024, height: 1024 }); }
+      catch (e) { console.log("[shadow] skipped:", e.message); }
+    }
     if (feats.length > 0) {
       // Chunk buildings so each rasterized SVG stays under librsvg's 1,000,000-element XML limit
       // (dense cells such as Bogota can exceed it in one document). Chunks are composited in the
@@ -549,6 +556,8 @@ async function runWorker(A) {
       const svg = makeChongqingCrystalBridgeSvg(br, { w: x1 - x0, h: y1 - y0, ox: x0, oy: y0 });
       await compositeSvg(base, paintedMask, svg, x0, y0, x1 - x0, y1 - y0, false, roofMask);
     }
+
+    if (photoReal) applyPhotoGrade(base, 1024, 1024, "sinosphere", x14 * 1024, y14 * 1024);
 
     if (!fluxUsed && feats.length === 0 && exposedSlabs.length === 0) {
       for (const t of srcTiles) appendTile(t.x, t.y, t.buf);

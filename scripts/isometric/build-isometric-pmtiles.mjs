@@ -24,6 +24,7 @@ import { loadNeighborhoodIndex, pixelToLonLat, getNeighborhoodTheme } from "../l
 import { classifyBuildingUse } from "../lib/building_use.mjs";
 import { writePmtilesV3 } from "../lib/whitebox_diff.mjs";
 import { gradeBaseGround, gradeFluxGround } from "../lib/style_ground_grade.mjs";
+import { makeShadowLayerSvg, applyPhotoGrade } from "../lib/photoreal_light.mjs";
 import { FLUX_GROUND_SCHEMA, openFluxGround, headFluxGround, fluxBaseForCell, whiteboxWaterMask, blendWaterLock } from "../lib/flux_ground_base.mjs";
 import { buildStyleRoadMotifsSvg } from "../lib/style_road_motifs_svg.mjs";
 
@@ -280,7 +281,7 @@ async function runWorker(A) {
   const wbPath = path.join(tmpDir, "whitebox.pmtiles");
   const srcKey = `data/${A.slug}-2d/${A.slug}-whitebox-topdown.pmtiles`;
   console.log(`[part ${A.part}/${A.parts}] downloading r2:${BUCKET}/${srcKey}...`);
-  const sz = await downloadR2(s3, srcKey, wbPath);
+  const sz = (process.env.WB_LOCAL && fs.existsSync(process.env.WB_LOCAL)) ? (fs.copyFileSync(process.env.WB_LOCAL, wbPath), fs.statSync(wbPath).size) : await downloadR2(s3, srcKey, wbPath);
   console.log(`[part ${A.part}/${A.parts}] downloaded ${(sz / 1e6).toFixed(1)} MB`);
 
   const { cells: allCells } = await enumerateSourceTiles(wbPath);
@@ -573,6 +574,18 @@ async function runWorker(A) {
       if (!fluxUsed) gradeBaseGround(base, "isometric");
       const layers = [];
       if (parkTreeSvg) layers.push({ input: Buffer.from(parkTreeSvg) });
+      // Photoreal lighting pass: soft projected cast shadows + contact AO under the buildings.
+      const photoReal = process.env.PHOTOREAL !== "off";
+      if (photoReal) {
+        try {
+          const shadowSvg = makeShadowLayerSvg(feats, { width: 1024, height: 1024 });
+          if (shadowSvg) {
+            const rawShadow = await sharp(Buffer.from(shadowSvg)).png().toBuffer();
+            const shadowBuf = await sharp(rawShadow).blur(1.5).png().toBuffer();
+            layers.push({ input: shadowBuf });
+          }
+        } catch (e) { console.log("[shadow] skipped:", e.message); }
+      }
       for (const buf of bldSvgBufs) layers.push({ input: buf });
       try {
         const tt = await pmT.getZxy(14, x14, y14);
@@ -587,6 +600,7 @@ async function runWorker(A) {
         .removeAlpha()
         .raw()
         .toBuffer();
+      if (photoReal) applyPhotoGrade(compBase, 1024, 1024, "isometric", x14 * 1024, y14 * 1024);
       const encoded = await Promise.all(srcTiles.map(async (t) => {
         const tbuf = Buffer.alloc(512 * 512 * 3);
         for (let yy = 0; yy < 512; yy++) compBase.copy(tbuf, yy * 512 * 3, ((t.qy * 512 + yy) * 1024 + t.qx * 512) * 3, ((t.qy * 512 + yy) * 1024 + t.qx * 512 + 512) * 3);
